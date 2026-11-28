@@ -253,7 +253,14 @@ body:has(>.liyi-back){flex-wrap:wrap;align-content:flex-start}
 
     <div class="section" id="backupSection">
       <h2>備份</h2>
-      <p class="muted">資料（含照片、影片）只存在這支手機的這個瀏覽器裡，不會自動同步。匯出的檔案可以自己傳到 Google Drive、iCloud 或其他地方保存；換手機或清除瀏覽資料前，請先匯出。含影片的備份檔會比較大，請耐心等候。</p>
+      <p class="muted">資料（含照片、影片）存在這支手機的這個瀏覽器裡。連結 Google 雲端硬碟後，新增、修改的墓位會自動備份；換手機或資料不見時，按「從雲端硬碟還原」。</p>
+      <p class="muted">從系統首頁、Safari、LINE 打開，iPhone 會分開存資料，連結也要各自做一次（LINE 裡無法連結 Google）。</p>
+      <div id="driveBox" style="margin:14px 0 18px">
+        <p id="driveMsg" class="muted" style="color:var(--ink)"></p>
+        <button id="driveConnect" class="btn primary" style="margin-top:10px">連結 Google 雲端硬碟</button>
+        <button id="driveRestore" class="btn plain" style="margin-top:10px" hidden>從雲端硬碟還原</button>
+      </div>
+      <p class="muted">也可以按「匯出備份」自己存一份檔案，傳到 Google Drive、iCloud 或其他地方保存。含影片的備份檔會比較大，請耐心等候。</p>
       <p id="storageInfo" class="muted"></p>
       <div class="row">
         <button id="expBtn" class="btn plain">匯出備份</button>
@@ -850,6 +857,7 @@ $('saveBtn').onclick=function(){
     revokeDraftUrls();
     return refreshHome();
   }).then(function(){
+    gdQueue(id,'put');
     $('saveBtn').disabled=false; $('saveBtn').textContent=doneText;
     openRadar(id);
     toast(isEdit?'已更新':'已儲存');
@@ -1169,6 +1177,7 @@ $('delBtn').onclick=function(){
   var g=R.grave; if(!g) return;
   if(!confirm('要刪除「'+g.name+'」的墓位記錄（含照片、影片）嗎？此動作無法復原。')) return;
   idbDeleteGraveAndMedia(g.id).then(refreshHome).then(function(){
+    gdQueue(g.id,'del');
     revokeRadarUrls(); show('home'); toast('已刪除');
   });
 };
@@ -1241,7 +1250,7 @@ $('impIn').addEventListener('change',function(e){
               }).catch(function(){});
             });
           });
-          return mchain.then(function(){n++;});
+          return mchain.then(function(){n++;gdQueue(id,'put');});
         });
       });
     });
@@ -1250,9 +1259,302 @@ $('impIn').addEventListener('change',function(e){
   .catch(function(){alert('這不是有效的備份檔，或匯入過程中發生錯誤。');});
 });
 
+/* ---------- Google 雲端硬碟自動備份（負責人 2026-11-28 指定、同意隱私例外） ----------
+ * 存到負責人自己的 Google 雲端硬碟「重生禮儀 系統備份／尋墓雷達」資料夾（跟重生禮儀系統同一個資料夾）。
+ * 權限只有 drive.file：只看得到、改得到本工具與系統自己建立的檔案，看不到雲端硬碟裡其他東西。
+ * 登入用系統同一組 Google Cloud 專案 liyi-crem 的 OAuth 用戶端（不是密碼）；整頁跳到 Google 再跳回來。
+ *   Google Cloud 的「已授權的重新導向 URI」要加上 https://grave-radar.vercel.app/
+ * 一個墓位＝一個資料檔（墓主、墓園、墓位、備註、座標＋照片影片清單），照片、影片各存一個原檔。
+ *   檔案上記 appProperties（xunmuKind＝grave／media／folder、xunmuGrave＝墓位 id、xunmuMedia＝照片 id），換手機也找得到。
+ * 新增、修改、匯入 → 排進「待上傳」；手機刪掉 → 雲端那份移到垃圾桶（Google 保留 30 天）。
+ *   沒連結或連結過期（約 1 小時）時先存手機，重新連結後自動補傳。第一次連結時把手機上全部墓位補傳一次。
+ * 「從雲端硬碟還原」：雲端有、手機沒有的墓位連同照片影片抓回來，手機已有的不動。
+ * 家屬模式（?family=1）完全不使用。
+ * localStorage：xunmu.gToken（通行證）、xunmu.gState（登入防偽碼）、xunmu.driveQueue（待上傳）、
+ *   xunmu.driveLast（上次備份時間）、xunmu.driveInit（已做過第一次補傳）。 */
+var GD={
+  CLIENT_ID:'822894287937-rk4362jddr8jko6n2nkvoshab6non1t8.apps.googleusercontent.com',
+  SCOPE:'https://www.googleapis.com/auth/drive.file',
+  API:'https://www.googleapis.com/drive/v3/files',
+  UP:'https://www.googleapis.com/upload/drive/v3/files',
+  K_TOKEN:'xunmu.gToken',K_STATE:'xunmu.gState',K_QUEUE:'xunmu.driveQueue',K_LAST:'xunmu.driveLast',K_INIT:'xunmu.driveInit'
+};
+var gdBusy=false,gdErr='',gdProgress='',gdFolderId=null,gdJustBack=false,gdKickTimer=0;
+function gdInLine(){return /\bLine\//i.test(navigator.userAgent);}
+function gdRedirect(){return location.origin+location.pathname.replace(/index\.html$/,'').replace(/([^/])$/,'$1/');}
+function gdQ(s){return String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'");}
+function gdTime(t){var d=new Date(t),p=function(n){return (n<10?'0':'')+n;};return (d.getMonth()+1)+'/'+d.getDate()+' '+p(d.getHours())+':'+p(d.getMinutes());}
+function gdQueueCount(){return Object.keys(readLocal(GD.K_QUEUE,{})||{}).length;}
+// "none"＝沒連結、"denied"＝沒允許雲端硬碟、"expired"＝過期、"ok"＝可以上傳
+function gdStatus(){
+  var t=readLocal(GD.K_TOKEN,null);
+  if(!t||!t.v) return 'none';
+  if(String(t.sc||'').indexOf(GD.SCOPE)===-1) return 'denied';
+  return t.exp>Date.now()+60000?'ok':'expired';
+}
+function gdExpire(){var t=readLocal(GD.K_TOKEN,null);if(t){t.exp=0;writeLocal(GD.K_TOKEN,t);}}
+function gdConnect(){
+  if(gdInLine()){alert('LINE 裡 Google 不允許登入。請用 Safari，或從系統主畫面的圖示打開尋墓雷達，再按一次連結。');return;}
+  var st=uid()+uid(); writeLocal(GD.K_STATE,st);
+  location.href='https://accounts.google.com/o/oauth2/v2/auth?'+[
+    'client_id='+encodeURIComponent(GD.CLIENT_ID),
+    'redirect_uri='+encodeURIComponent(gdRedirect()),
+    'response_type=token',
+    'scope='+encodeURIComponent(GD.SCOPE),
+    'state='+encodeURIComponent(st)
+  ].join('&');
+}
+// 從 Google 跳回來：網址 # 後面帶通行證，收下後清掉網址
+function gdHandleReturn(){
+  var h=location.hash||'';
+  if(h.indexOf('access_token=')===-1&&h.indexOf('error=')===-1) return;
+  var p={};
+  h.replace(/^#/,'').split('&').forEach(function(kv){var i=kv.indexOf('=');if(i>0)p[decodeURIComponent(kv.slice(0,i))]=decodeURIComponent(kv.slice(i+1));});
+  try{history.replaceState(null,'',location.pathname+location.search);}catch(e){}
+  var want=readLocal(GD.K_STATE,null); try{localStorage.removeItem(GD.K_STATE);}catch(e){}
+  gdJustBack=true;
+  if(!want||p.state!==want){gdErr='登入資料對不上，請再按一次「連結 Google 雲端硬碟」';return;}
+  if(p.error){gdErr=p.error==='access_denied'?'Google 那邊沒有按「允許」':'Google 登入失敗（'+p.error+'）';return;}
+  writeLocal(GD.K_TOKEN,{v:p.access_token,sc:p.scope||GD.SCOPE,exp:Date.now()+(parseInt(p.expires_in,10)||3600)*1000});
+}
+function gdCall(url,opt,raw){
+  if(gdStatus()!=='ok') return Promise.reject(gdStatus());
+  opt=opt||{}; opt.headers=opt.headers||{}; opt.headers.Authorization='Bearer '+readLocal(GD.K_TOKEN,null).v;
+  return fetch(url,opt).then(function(r){
+    if(r.status===401){gdExpire();throw 'expired';}
+    if(r.status===403) return r.text().then(function(x){
+      throw /accessNotConfigured|SERVICE_DISABLED|has not been used/.test(x)?'Google Cloud 還沒啟用「Google Drive API」'
+        :(/storageQuota|quotaExceeded/.test(x)?'Google 雲端硬碟空間不足':'Google 不允許存到雲端硬碟（請按「重新連結」並允許雲端硬碟）');
+    });
+    if(r.status===404) throw 'notfound';
+    if(!r.ok) throw 'Google 雲端硬碟回應錯誤（'+r.status+'）';
+    if(raw) return r;
+    return r.status===204?null:r.json();
+  });
+}
+function gdFindOne(query){
+  return gdCall(GD.API+'?pageSize=1&fields=files(id)&q='+encodeURIComponent(query)).then(function(j){return j.files&&j.files[0]?j.files[0].id:null;});
+}
+function gdMakeFolder(name,props,parent){
+  var meta={name:name,mimeType:'application/vnd.google-apps.folder',appProperties:props};
+  if(parent) meta.parents=[parent];
+  return gdCall(GD.API+'?fields=id',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(meta)}).then(function(f){return f.id;});
+}
+// 「重生禮儀 系統備份」（系統建的就沿用）裡面的「尋墓雷達」資料夾
+function gdFolder(){
+  if(gdFolderId) return Promise.resolve(gdFolderId);
+  return gdFindOne("appProperties has { key='xunmuKind' and value='folder' } and trashed=false").then(function(id){
+    if(id) return id;
+    return gdFindOne("appProperties has { key='liyiKind' and value='folder' } and trashed=false").then(function(pid){
+      return pid||gdMakeFolder('重生禮儀 系統備份',{liyiKind:'folder'});
+    }).then(function(pid){return gdMakeFolder('尋墓雷達',{xunmuKind:'folder'},pid);});
+  }).then(function(id){gdFolderId=id;return id;});
+}
+function gdListAll(query){
+  var out=[];
+  function page(tok){
+    return gdCall(GD.API+'?pageSize=1000&fields=nextPageToken,files(id,appProperties)&q='+encodeURIComponent(query)+(tok?'&pageToken='+encodeURIComponent(tok):'')).then(function(j){
+      out=out.concat(j.files||[]); return j.nextPageToken?page(j.nextPageToken):out;
+    });
+  }
+  return page('');
+}
+function gdTrash(ids){
+  return ids.reduce(function(c,id){
+    return c.then(function(){
+      return gdCall(GD.API+'/'+encodeURIComponent(id)+'?fields=id',{method:'PATCH',headers:{'Content-Type':'application/json'},body:'{"trashed":true}'})
+        .catch(function(e){if(e!=='notfound') throw e;});
+    });
+  },Promise.resolve());
+}
+function gdBaseName(g){return '尋墓雷達_'+(g.name||'未填姓名')+(g.cemetery?'_'+g.cemetery:'');}
+function gdExt(mime,kind){
+  var m={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/heic':'heic','video/mp4':'mp4','video/quicktime':'mov'};
+  return m[mime]||(kind==='video'?'mov':'jpg');
+}
+// 上傳一個檔：5MB 以下一次送（multipart），較大的影片用分段上傳的方式（resumable）
+function gdUploadOnce(meta,body,mime){
+  var b='xunmu'+uid();
+  var all=new Blob(['--'+b+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+JSON.stringify(meta)+'\r\n--'+b+'\r\nContent-Type: '+mime+'\r\n\r\n',body,'\r\n--'+b+'--']);
+  return gdCall(GD.UP+'?uploadType=multipart&fields=id',{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+b},body:all});
+}
+function gdUpload(meta,body,mime){
+  if((body.size||0)<=5*1024*1024) return gdUploadOnce(meta,body,mime);
+  return gdCall(GD.UP+'?uploadType=resumable&fields=id',{method:'POST',headers:{'Content-Type':'application/json; charset=UTF-8','X-Upload-Content-Type':mime},body:JSON.stringify(meta)},true).then(function(r){
+    var loc=r.headers.get('Location');
+    if(!loc) return gdUploadOnce(meta,body,mime);   // 瀏覽器讀不到上傳位置時，改用一次送
+    return fetch(loc,{method:'PUT',headers:{'Content-Type':mime},body:body}).then(function(r2){
+      if(r2.status===401){gdExpire();throw 'expired';}
+      if(!r2.ok) throw '影片上傳失敗（'+r2.status+'）';
+      return r2.json();
+    });
+  });
+}
+function gdGetGrave(id){
+  return tx(['graves'],'readonly').then(function(t){return reqp(t.objectStore('graves').get(id));});
+}
+// 同步一個墓位：op＝"put"（新增／修改）或 "del"（手機已刪除 → 雲端移到垃圾桶）
+function gdSyncOne(id,op){
+  return gdListAll("appProperties has { key='xunmuGrave' and value='"+gdQ(id)+"' } and trashed=false").then(function(files){
+    if(op==='del') return gdTrash(files.map(function(f){return f.id;}));
+    return gdGetGrave(id).then(function(g){
+      if(!g) return;   // 手機上找不到（可能剛好被刪），不動雲端；刪除只認 "del"
+      var jsonIds=[],cloudMedia={};
+      files.forEach(function(f){
+        var p=f.appProperties||{};
+        if(p.xunmuKind==='grave') jsonIds.push(f.id);
+        else if(p.xunmuKind==='media'&&p.xunmuMedia) cloudMedia[p.xunmuMedia]=f.id;
+      });
+      return gdFolder().then(function(folder){
+        return idbGetMediaForGrave(id).then(function(list){
+          var keep={},out=[],chain=Promise.resolve();
+          list.forEach(function(m,i){
+            keep[m.id]=true;
+            chain=chain.then(function(){
+              if(cloudMedia[m.id]) return cloudMedia[m.id];
+              var mime=m.mime||(m.blob&&m.blob.type)||'application/octet-stream';
+              gdProgress=(g.name||'')+' 的'+(m.kind==='video'?'影片':'照片')+' '+(i+1)+'/'+list.length; gdRender();
+              return gdUpload({name:gdBaseName(g)+'_'+(m.kind==='video'?'影片':'照片')+(i+1)+'.'+gdExt(mime,m.kind),parents:[folder],mimeType:mime,
+                appProperties:{xunmuKind:'media',xunmuGrave:id,xunmuMedia:m.id}},m.blob,mime).then(function(f){return f.id;});
+            }).then(function(fid){out.push({id:m.id,kind:m.kind,mime:m.mime||'',size:m.size||(m.blob?m.blob.size:0),file:fid});});
+          });
+          return chain.then(function(){
+            // 手機上已移除的照片影片 → 雲端移到垃圾桶
+            return gdTrash(Object.keys(cloudMedia).filter(function(k){return !keep[k];}).map(function(k){return cloudMedia[k];}));
+          }).then(function(){
+            var text=JSON.stringify({app:'xunmu',version:3,savedAt:Date.now(),
+              grave:{id:g.id,name:g.name,cemetery:g.cemetery,plot:g.plot,note:g.note,lat:g.lat,lng:g.lng,acc:g.acc,time:g.time},media:out});
+            var blob=new Blob([text],{type:'application/json'});
+            var name=gdBaseName(g)+'.json';
+            function create(){return gdUpload({name:name,parents:[folder],mimeType:'application/json',appProperties:{xunmuKind:'grave',xunmuGrave:id}},blob,'application/json');}
+            if(!jsonIds.length) return create();
+            var b='xunmu'+uid();
+            var body=new Blob(['--'+b+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'+JSON.stringify({name:name})+'\r\n--'+b+'\r\nContent-Type: application/json\r\n\r\n',blob,'\r\n--'+b+'--']);
+            return gdCall(GD.UP+'/'+encodeURIComponent(jsonIds[0])+'?uploadType=multipart&fields=id',{method:'PATCH',headers:{'Content-Type':'multipart/related; boundary='+b},body:body})
+              .then(function(){return gdTrash(jsonIds.slice(1));})
+              .catch(function(e){if(e==='notfound') return create(); throw e;});
+          });
+        });
+      });
+    });
+  });
+}
+function gdQueue(id,op){
+  if(FAMILY_MODE) return;
+  var q=readLocal(GD.K_QUEUE,{})||{};
+  q[id]={op:op,at:Date.now()+Math.random()};
+  writeLocal(GD.K_QUEUE,q);
+  gdKick();
+}
+function gdKick(){clearTimeout(gdKickTimer);gdKickTimer=setTimeout(gdSyncAll,400);}
+function gdSyncAll(){
+  if(FAMILY_MODE) return;
+  if(gdBusy||gdStatus()!=='ok'){gdRender();return;}
+  var q=readLocal(GD.K_QUEUE,{})||{}, ids=Object.keys(q);
+  if(!ids.length){gdRender();return;}
+  gdBusy=true; gdErr=''; gdRender();
+  ids.reduce(function(c,id){
+    var item=q[id];
+    return c.then(function(){return gdSyncOne(id,item.op);}).then(function(){
+      var cur=readLocal(GD.K_QUEUE,{})||{};
+      if(cur[id]&&cur[id].at===item.at){delete cur[id];writeLocal(GD.K_QUEUE,cur);}   // 上傳中又改過的，留著下一輪再傳
+      writeLocal(GD.K_LAST,Date.now()); gdRender();
+    });
+  },Promise.resolve()).then(function(){
+    gdBusy=false; gdProgress=''; gdRender();
+    if(gdQueueCount()) gdKick();
+  }).catch(function(e){
+    gdBusy=false; gdProgress='';
+    if(e==='notfound') gdFolderId=null;   // 資料夾可能被刪了，下次重新找或建立
+    gdErr=(e==='expired'||e==='none'||e==='denied')?'':(typeof e==='string'&&e!=='notfound'?e:'網路不穩，沒有傳完');
+    gdRender();
+  });
+}
+function gdRender(){
+  if(FAMILY_MODE||!$('driveBox')) return;
+  var st=gdStatus(), n=gdQueueCount(), last=readLocal(GD.K_LAST,null), msg;
+  var wait=n?'還有 '+n+' 筆待上傳，':'';
+  if(st!=='ok'&&gdInLine()) msg='LINE 裡 Google 不允許登入。請用 Safari，或從系統主畫面的圖示打開，再連結。'+(n?wait+'連結後會自動補傳。':'');
+  else if(st==='none') msg=(gdErr?gdErr+'。':'')+'還沒連結。連結後，新增、修改的墓位（含照片、影片）會自動備份到您的 Google 雲端硬碟。';
+  else if(st==='denied') msg='Google 那邊沒有允許雲端硬碟，請按「重新連結」並允許。';
+  else if(st==='expired') msg='連結已過期（約 1 小時要重新連結一次），請按「重新連結」。'+(n?wait+'連結後會自動補傳。':'');
+  else if(gdBusy) msg='正在備份到雲端硬碟…'+(gdProgress?'（'+gdProgress+'）':'')+(n>1?'還有 '+n+' 筆':'');
+  else if(gdErr) msg=gdErr+'。'+(n?wait+'會自動再試。':'');
+  else if(n) msg=wait+'等一下會自動上傳。';
+  else msg='已自動備份到 Google 雲端硬碟「重生禮儀 系統備份／尋墓雷達」'+(last?'（最後備份 '+gdTime(last)+'）':'')+'。';
+  $('driveMsg').textContent=msg;
+  $('driveConnect').hidden=(st==='ok');
+  $('driveConnect').textContent=(st==='none')?'連結 Google 雲端硬碟':'重新連結';
+  $('driveRestore').hidden=(st!=='ok');
+}
+// 從雲端硬碟還原：雲端有、手機沒有的墓位抓回來（手機已有的不動）
+function gdRestore(){
+  if(gdStatus()!=='ok'){gdRender();alert('請先連結 Google 雲端硬碟');return;}
+  var btn=$('driveRestore'); btn.disabled=true; btn.textContent='還原中…（照片影片較多會比較久）';
+  var n=0,bad=0;
+  idbGetAllGraves().then(function(list){
+    var have={}; list.forEach(function(g){have[g.id]=true;});
+    return gdListAll("appProperties has { key='xunmuKind' and value='grave' } and trashed=false").then(function(files){
+      return files.reduce(function(c,f){
+        var gid=(f.appProperties||{}).xunmuGrave;
+        if(!gid||have[gid]) return c;
+        have[gid]=true;
+        return c.then(function(){
+          return gdCall(GD.API+'/'+encodeURIComponent(f.id)+'?alt=media',{},true).then(function(r){return r.json();}).then(function(j){
+            var x=j&&j.grave;
+            if(!j||j.app!=='xunmu'||!x||typeof x.lat!=='number'||typeof x.lng!=='number'){bad++;return;}
+            var meta={id:String(x.id||gid),name:String(x.name||''),cemetery:String(x.cemetery||''),plot:String(x.plot||''),
+              note:String(x.note||''),lat:x.lat,lng:x.lng,acc:Number(x.acc)||0,time:Number(x.time)||Date.now()};
+            var media=Array.isArray(j.media)?j.media:[];
+            btn.textContent='還原中…（'+(meta.name||'')+'）';
+            // 先放照片影片、最後放墓位：中途斷掉時，下次還原會重抓這一筆
+            return media.reduce(function(mc,m){
+              return mc.then(function(){
+                if(!m||!m.file) return;
+                return gdCall(GD.API+'/'+encodeURIComponent(m.file)+'?alt=media',{},true).then(function(r){return r.blob();}).then(function(blob){
+                  return idbAddMedia({id:String(m.id||uid()),graveId:meta.id,kind:m.kind==='video'?'video':'image',mime:m.mime||blob.type,size:blob.size,blob:blob,time:meta.time});
+                }).catch(function(e){if(e==='expired') throw e; bad++;});
+              });
+            },Promise.resolve()).then(function(){return idbPutGrave(meta);}).then(function(){n++;});
+          });
+        });
+      },Promise.resolve());
+    });
+  }).then(function(){
+    return refreshHome();
+  }).then(function(){
+    alert(n?('已從雲端硬碟還原 '+n+' 筆墓位'+(bad?'（有 '+bad+' 個照片影片或檔案讀不到）':'')+'。'):'雲端硬碟上的墓位，這裡都已經有了。');
+  }).catch(function(e){
+    refreshHome();
+    alert(e==='expired'?'連結過期了，請按「重新連結」後再還原一次（已還原的不會重複）。':'還原沒有完成：'+(typeof e==='string'?e:'網路不穩')+'。請再按一次（已還原的不會重複）。');
+  }).then(function(){
+    btn.disabled=false; btn.textContent='從雲端硬碟還原'; gdRender();
+  });
+}
+function gdAfterLoad(){
+  if(FAMILY_MODE) return;
+  // 第一次連結：手機上現有的墓位全部補傳一次
+  if(gdStatus()==='ok'&&!readLocal(GD.K_INIT,false)){
+    var q=readLocal(GD.K_QUEUE,{})||{};
+    graves.forEach(function(g){if(!q[g.id]) q[g.id]={op:'put',at:Date.now()+Math.random()};});
+    writeLocal(GD.K_QUEUE,q); writeLocal(GD.K_INIT,true);
+  }
+  gdRender(); gdSyncAll();
+  if(gdJustBack){
+    gdJustBack=false;
+    setTimeout(function(){$('backupSection').scrollIntoView({block:'start'});},50);
+    if(gdStatus()==='ok') toast('已連結 Google 雲端硬碟');
+  }
+}
+$('driveConnect').onclick=gdConnect;
+$('driveRestore').onclick=gdRestore;
+document.addEventListener('visibilitychange',function(){if(!document.hidden){gdRender();gdSyncAll();}});
+setInterval(function(){if(!document.hidden){gdRender();if(gdQueueCount())gdSyncAll();}},60000);
+
 /* ---------- 啟動 ---------- */
+gdHandleReturn();
 applyFamilyMode();
-migrateOld().catch(function(){}).then(refreshHome).catch(function(){
+migrateOld().catch(function(){}).then(refreshHome).then(function(){try{gdAfterLoad();}catch(e){}}).catch(function(){
   $('list').innerHTML='<p class="empty">這個瀏覽器不支援本機儲存，無法使用本工具。請改用 Safari 或 Chrome 開啟。</p>';
 });
 show('home');
